@@ -1,0 +1,17 @@
+name: Risky example — do not use
+on:
+  pull_request_target:
+permissions: write-all
+jobs:
+  build:
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@main
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: some-org/deploy-action
+      - name: Greet
+        run: echo "Thanks for ${{ github.event.issue.title }}"
+      - run: curl -fsSL https://example.com/install.sh | bash
+      - run: echo "${{ secrets.DEPLOY_TOKEN }}"
+      - run: chmod 777 ./deploy.sh
