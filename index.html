@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>actions-guard — audit a GitHub Actions workflow before you trust it</title>
+<meta name="description" content="Free tool: paste a GitHub Actions workflow and get a security score with line-by-line findings. Runs entirely in your browser.">
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 0 auto; max-width: 860px; padding: 24px 16px 64px; line-height: 1.5; }
+  h1 { margin-bottom: 4px; }
+  .sub { opacity: .75; margin-top: 0; }
+  textarea { width: 100%; min-height: 260px; font-family: ui-monospace, monospace; font-size: 13px; padding: 12px; box-sizing: border-box; border-radius: 8px; }
+  button { padding: 10px 18px; border-radius: 8px; border: 0; cursor: pointer; font-weight: 600; margin: 12px 8px 12px 0; }
+  .primary { background: #1f6feb; color: #fff; }
+  #score { font-size: 28px; font-weight: 700; margin: 16px 0 4px; }
+  .finding { border-left: 4px solid #999; padding: 8px 12px; margin: 10px 0; background: rgba(127,127,127,.08); border-radius: 0 8px 8px 0; }
+  .error { border-color: #d1242f; } .warning { border-color: #bf8700; } .info { border-color: #1f6feb; }
+  .sev { font-weight: 700; text-transform: uppercase; font-size: 12px; }
+  .fix { opacity: .8; font-size: 14px; }
+  footer { margin-top: 40px; opacity: .7; font-size: 14px; }
+</style>
+</head>
+<body>
+<h1>actions-guard</h1>
+<p class="sub">Audit a GitHub Actions workflow before you trust it. Paste the YAML below — everything runs in your browser, nothing is uploaded.</p>
+<textarea id="input" spellcheck="false" placeholder="name: CI&#10;on: pull_request&#10;..."></textarea>
+<div>
+  <button class="primary" id="audit">Audit workflow</button>
+  <button id="risky">Load risky example</button>
+  <button id="safe">Load safe example</button>
+</div>
+<div id="score"></div>
+<div id="results"></div>
+<footer>Built by Taha Ahsan · <a href="https://github.com/taha080/actions-guard">Source on GitHub</a> · CLI version: <code>python actions_guard.py workflow.yml</code></footer>
+<script>
+const UNTRUSTED = ["github.event.issue.title","github.event.issue.body","github.event.pull_request.title","github.event.pull_request.body","github.event.pull_request.head.ref","github.event.pull_request.head.label","github.event.comment.body","github.event.review.body","github.event.review_comment.body","github.event.discussion.title","github.event.discussion.body","github.event.pages","github.head_ref","github.event.commits","github.event.head_commit.message","github.event.head_commit.author.email","github.event.head_commit.author.name"];
+const MOVING = ["main","master","latest","head","develop","trunk"];
+const PENALTY = {info:3, warning:10, error:25};
+
+function audit(text) {
+  const lines = text.split("\n"), findings = [];
+  const add = (rule, severity, line, message, advice) => findings.push({rule, severity, line, message, advice});
+  const hasPRT = lines.some(l => /\bpull_request_target\b/.test(l));
+  const hasPerms = lines.some(l => /^\s*permissions:/.test(l));
+  const hasTimeout = lines.some(l => /^\s*timeout-minutes:/.test(l));
+  let inRun = false, runIndent = 0, jobs = 0, jobLine = 1;
+
+  lines.forEach((raw, i) => {
+    const idx = i + 1, stripped = raw.trim();
+    if (!stripped || stripped.startsWith("#")) return;
+    const indent = raw.length - raw.trimStart().length;
+    const job = raw.match(/^  ([A-Za-z0-9_-]+):\s*$/);
+    if (job && !["on","env","permissions","concurrency","defaults"].includes(job[1])) { jobs++; jobLine = idx; }
+
+    if (/\bpull_request_target\b/.test(raw))
+      add("AG101","warning",idx,"pull_request_target trigger: runs in the base repository context, with secrets and a write token, even for fork pull requests.","Prefer pull_request. Never check out or run code from the pull request head here.");
+
+    const uses = raw.match(/^\s*-?\s*uses:\s*['"]?([^'"\s#]+)/);
+    if (uses) {
+      const ref = uses[1];
+      if (ref.startsWith("docker://")) {
+        const tag = ref.split("@")[1] || "";
+        if (!tag || tag === "latest") add("AG103","warning",idx,`Docker action '${ref}' uses a moving or missing image tag.`,"Pin the image by digest (image@sha256:...).");
+      } else if (!ref.startsWith("./") && !ref.startsWith("../")) {
+        if (!ref.includes("@")) add("AG102","error",idx,`Action '${ref}' has no ref at all; GitHub will use the default branch.`,"Pin actions to a full commit SHA.");
+        else {
+          const name = ref.slice(0, ref.lastIndexOf("@")), version = ref.slice(ref.lastIndexOf("@") + 1);
+          if (MOVING.includes(version.toLowerCase())) add("AG102","error",idx,`Action '${name}' is pinned to the moving branch '${version}'; whoever can push there controls code that runs with your token.`,"Pin to a full 40-character commit SHA.");
+          else if (!/^[0-9a-f]{40}$/.test(version)) add("AG102","info",idx,`Action '${name}' is pinned to tag '${version}', which its owner can move.`,"Pin to a full commit SHA and keep the tag in a comment.");
+        }
+      }
+    }
+
+    if (/^\s*permissions:\s*write-all\s*$/.test(raw))
+      add("AG104","error",idx,"permissions: write-all grants the token write access to everything.","List only the permissions each job needs, e.g. permissions: { contents: read }.");
+    const perm = raw.match(/^\s{2,}([a-z-]+):\s*write\s*$/);
+    if (perm && ["contents","packages","id-token","actions"].includes(perm[1]))
+      add("AG105","info",idx,`Token permission '${perm[1]}: write' is granted; make sure this job really needs it.`,"Drop write permissions the job does not use.");
+    if (hasPRT && /(github\.event\.pull_request\.head\.(sha|ref)|github\.head_ref)/.test(raw))
+      add("AG106","error",idx,"Checks out the pull request head under pull_request_target: untrusted code runs with your secrets and write token (the classic 'pwn request').","Check out the base branch, or split build and privileged steps across workflows.");
+    if (/runs-on:.*self-hosted/.test(raw))
+      add("AG107","warning",idx,"Self-hosted runner: workflow code runs on your own machine, and fork pull requests can reach it on public repositories.","Use GitHub-hosted runners for public repos, or ephemeral runners with approval.");
+    if (/(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/.test(raw))
+      add("AG108","error",idx,"A value shaped like a live API key or private key is hard-coded in the workflow (value hidden).","Move it to repository secrets and rotate the exposed credential.");
+
+    let runText = null;
+    const run = raw.match(/^\s*-?\s*run:\s*(.*)$/);
+    if (run) {
+      inRun = ["|",">","|-",">-","|+ ",">+"].includes(run[1].trim()) || ["|",">","|-",">-","|+",">+"].includes(run[1].trim());
+      runIndent = indent;
+      if (!inRun) runText = run[1];
+    } else if (inRun) {
+      if (indent > runIndent) runText = stripped; else inRun = false;
+    }
+    if (runText) {
+      for (const m of runText.matchAll(/\$\{\{\s*([^}]+)\}\}/g)) {
+        const ctx = m[1].trim();
+        if (UNTRUSTED.some(u => ctx.startsWith(u)))
+          add("AG109","error",idx,`Untrusted value '\${{ ${ctx} }}' is interpolated directly into a shell command; an attacker who controls that text can inject commands.`,"Pass it through an env: variable and reference the variable quoted.");
+        else if (ctx.startsWith("inputs.") || ctx.startsWith("github.event.inputs."))
+          add("AG110","warning",idx,`Workflow input '\${{ ${ctx} }}' is interpolated into a shell command.`,"Pass inputs through env: variables and quote them.");
+      }
+      if (/\b(echo|printf|Write-Host|Write-Output|print)\b[^\n]*(\$\{\{\s*secrets\.|\$[A-Z_]*SECRET|\$[A-Z_]*TOKEN)/i.test(runText))
+        add("AG111","error",idx,"A secret appears to be printed to the workflow log.","Never echo secrets; transformed or split values leak past masking.");
+      if (/(curl|wget|irm|iwr)\b[^|]*\|\s*(sh|bash|zsh|powershell|pwsh|python3?|node)\b/i.test(runText))
+        add("AG112","warning",idx,"A downloaded script is piped straight into a shell; you run whatever the server sends today.","Download, verify a checksum, then run the pinned file.");
+      if (/\bchmod\s+(-R\s+)?777\b/.test(runText))
+        add("AG113","warning",idx,"chmod 777 makes files world-writable inside the job.","Grant the narrowest mode that works, e.g. 755 or 644.");
+    }
+  });
+
+  if (!hasPerms) add("AG114","warning",1,"No permissions: block anywhere, so the token gets the repository's default (often permissive) scope.","Add a top-level permissions: { contents: read } and widen only jobs that need more.");
+  if (jobs && !hasTimeout) add("AG115","info",jobLine,"No timeout-minutes anywhere; a hung job runs until the 6-hour platform limit.","Set timeout-minutes on each job so stuck jobs fail fast.");
+
+  findings.sort((a,b) => a.line - b.line || a.rule.localeCompare(b.rule));
+  const score = Math.max(0, 100 - findings.reduce((s,f) => s + PENALTY[f.severity], 0));
+  const grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : score >= 40 ? "D" : "F";
+  return {score, grade, findings};
+}
+
+const RISKY = `name: Risky example — do not use
+on:
+  pull_request_target:
+permissions: write-all
+jobs:
+  build:
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@main
+        with:
+          ref: \${{ github.event.pull_request.head.sha }}
+      - uses: some-org/deploy-action
+      - name: Greet
+        run: echo "Thanks for \${{ github.event.issue.title }}"
+      - run: curl -fsSL https://example.com/install.sh | bash
+      - run: echo "\${{ secrets.DEPLOY_TOKEN }}"
+      - run: chmod 777 ./deploy.sh
+`;
+const SAFE = `name: CI
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Show the pull request title safely
+        env:
+          TITLE: \${{ github.event.pull_request.title }}
+        run: echo "Title: $TITLE"
+      - run: python -m pytest -q
+`;
+
+function show() {
+  const result = audit(document.getElementById("input").value);
+  document.getElementById("score").textContent = `Score: ${result.score}/100 · Grade ${result.grade}`;
+  const box = document.getElementById("results");
+  box.innerHTML = "";
+  if (!result.findings.length) { box.textContent = "No findings. This workflow looks clean."; return; }
+  for (const f of result.findings) {
+    const div = document.createElement("div");
+    div.className = "finding " + f.severity;
+    const head = document.createElement("div");
+    head.innerHTML = `<span class="sev"></span> <strong></strong>`;
+    head.querySelector(".sev").textContent = f.severity;
+    head.querySelector("strong").textContent = `${f.rule} · line ${f.line}`;
+    const msg = document.createElement("div"); msg.textContent = f.message;
+    const fix = document.createElement("div"); fix.className = "fix"; fix.textContent = "Fix: " + f.advice;
+    div.append(head, msg, fix);
+    box.appendChild(div);
+  }
+}
+document.getElementById("audit").onclick = show;
+document.getElementById("risky").onclick = () => { document.getElementById("input").value = RISKY; show(); };
+document.getElementById("safe").onclick = () => { document.getElementById("input").value = SAFE; show(); };
+</script>
+</body>
+</html>
